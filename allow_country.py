@@ -5,6 +5,8 @@
     sudo ./allow_country.py gr --mode permissive    # + addresses located in Greece
     ./allow_country.py gr cy --mode permissive --dry-run
     ./allow_country.py gr --mode permissive --check 198.51.100.25
+    ./allow_country.py gr --mode permissive --export-json gr-permissive.json
+    sudo ./allow_country.py --restore               # undo: back to the previous rules
 
 strict      Address blocks registered to the country at the regional internet
             registries (RIPE NCC, ARIN, APNIC, LACNIC, AFRINIC), plus ipdeny.
@@ -15,7 +17,9 @@ permissive  Everything in strict, plus every address that any geolocation
 
 The firewall is only touched after every source has been loaded and checked.
 The new rules are built off to the side and switched in with one atomic step,
-so if anything fails the rules in force stay exactly as they were.
+so if anything fails the rules in force stay exactly as they were. The rules
+in force before a change are saved first (--restore puts them back), and every
+dropped packet is logged with the tag "country-block".
 
 Standard library only. Needs Python 3.7+, iptables, and optionally ipset.
 """
@@ -23,6 +27,7 @@ Standard library only. Needs Python 3.7+, iptables, and optionally ipset.
 import argparse
 import bisect
 import concurrent.futures
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -39,6 +44,7 @@ from functools import partial
 USER_AGENT = "allow-country/2.0"
 BITS = {4: 32, 6: 128}
 CHAIN = "countryallow"
+LOG_PREFIX = "country-block"  # dropped packets are logged with this tag
 SHRINK_LIMIT = 0.90  # refuse a new list smaller than 90% of the last applied one
 
 
@@ -414,12 +420,30 @@ class Firewall:
     def __init__(self, family):
         self.family = family
         prefix = "iptables" if family == 4 else "ip6tables"
-        self.iptables, self.restore = tool(prefix), tool(prefix + "-restore")
-        if not self.iptables or not self.restore:
-            raise Abort("%s / %s-restore not found" % (prefix, prefix))
+        self.iptables, self.restore, self.save = tool(prefix), tool(prefix + "-restore"), tool(prefix + "-save")
+        if not self.iptables or not self.restore or not self.save:
+            raise Abort("%s, %s-restore and %s-save are all needed" % (prefix, prefix, prefix))
         current = run([self.iptables, "-S", "INPUT"]).stdout
         live_a = re.search(r"-j %s-a\b" % CHAIN, current) is not None
         self.stage, self.other = (CHAIN + "-b", CHAIN + "-a") if live_a else (CHAIN + "-a", CHAIN + "-b")
+
+    def backup(self, directory, stamp):
+        """Save the rules in force, unless they are exactly what this script left
+        last time (then the earlier backup already holds the state before it)."""
+        current = run([self.save]).stdout
+        if fingerprint(current) == read_text(self.mark(directory)).strip():
+            return None
+        if "*filter" not in current:  # nothing loaded yet: the kernel default accepts everything
+            current += "*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\nCOMMIT\n"
+        path = os.path.join(directory, "%s.ipv%d.rules" % (stamp, self.family))
+        write_private(path, current)
+        return path
+
+    def remember(self, directory):
+        write_private(self.mark(directory), fingerprint(run([self.save]).stdout) + "\n")
+
+    def mark(self, directory):
+        return os.path.join(directory, "ipv%d.managed" % self.family)
 
     def transaction(self, lines, table="filter", flush_table=False):
         text = "\n".join(["*" + table] + lines + ["COMMIT", ""])
@@ -431,7 +455,8 @@ class Firewall:
         for i in range(0, len(matches), BATCH):
             self.transaction(["-A %s %s -j ACCEPT" % (self.stage, m) for m in matches[i:i + BATCH]])
 
-    def switch(self, flush_nat_mangle):
+    def switch(self, flush_nat_mangle, log_limit):
+        """`log_limit`: None = do not log, "" = log every dropped packet, "10/second" = at most that."""
         lines = [":INPUT DROP [0:0]", ":FORWARD DROP [0:0]", ":OUTPUT ACCEPT [0:0]",
                  "-F INPUT", "-F FORWARD", "-F OUTPUT",
                  "-A INPUT -i lo -j ACCEPT",
@@ -440,6 +465,11 @@ class Firewall:
             # IPv6 cannot work without ICMPv6 (neighbour discovery) and link-local traffic.
             lines += ["-A INPUT -p ipv6-icmp -j ACCEPT", "-A INPUT -s fe80::/10 -j ACCEPT"]
         lines += ["-A INPUT -j %s" % self.stage, "-A OUTPUT -o lo -j ACCEPT"]
+        if log_limit is not None:
+            # Whatever reaches the end of INPUT or FORWARD is about to be dropped by the policy.
+            limit = "-m limit --limit %s " % log_limit if log_limit else ""
+            lines += ['-A INPUT %s-j LOG --log-prefix "%s: "' % (limit, LOG_PREFIX),
+                      '-A FORWARD %s-j LOG --log-prefix "%s-fwd: "' % (limit, LOG_PREFIX)]
         self.transaction(lines)
         if flush_nat_mangle:
             self.transaction([":%s ACCEPT [0:0]" % c for c in ("PREROUTING", "INPUT", "OUTPUT", "POSTROUTING")],
@@ -453,6 +483,88 @@ class Firewall:
         for chain in (self.other, CHAIN):
             run([self.iptables, "-F", chain], check=False)
             run([self.iptables, "-X", chain], check=False)
+
+
+def fingerprint(rules):
+    """Identity of an iptables-save dump, ignoring timestamps and packet counters."""
+    lines = [re.sub(r"\[\d+:\d+\]", "", line).strip() for line in rules.splitlines()
+             if not line.startswith("#")]
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+
+
+def read_text(path):
+    try:
+        with open(path) as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def write_private(path, text):
+    """Firewall rules are sensitive: readable by the owner only."""
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+        fh.write(text)
+
+
+def table_blocks(rules):
+    """Split an iptables-save dump into {table name: text of that table}."""
+    blocks, name, lines = {}, None, []
+    for line in rules.splitlines():
+        if line.startswith("*"):
+            name, lines = line[1:].strip(), [line]
+        elif name:
+            lines.append(line)
+            if line.strip() == "COMMIT":
+                blocks[name] = "\n".join(lines) + "\n"
+                name = None
+    return blocks
+
+
+def list_backups(directory):
+    """[(backup id, family, path, has_country_rules)], oldest first."""
+    found = []
+    for name in sorted(os.listdir(directory)) if os.path.isdir(directory) else []:
+        match = re.fullmatch(r"(.+)\.ipv([46])\.rules", name)
+        if match:
+            path = os.path.join(directory, name)
+            ours = re.search(r"^-A INPUT .*-j %s-[ab]\b" % CHAIN, read_text(path), re.M) is not None
+            found.append((match.group(1), int(match.group(2)), path, ours))
+    return found
+
+
+def restore_backup(opts):
+    """Put back the rules saved before this script changed them."""
+    backups = list_backups(opts.backup_dir)
+    if not backups:
+        raise Abort("no backups in %s; nothing to restore" % opts.backup_dir)
+    if opts.restore != "previous" and opts.restore not in {b[0] for b in backups}:
+        raise Abort("no backup called '%s'; see --list-backups" % opts.restore)
+    tables = ["filter"] + (["nat", "mangle"] if opts.flush_nat_mangle else [])
+    ipset = tool("ipset")
+    for family in (4, 6):
+        mine = [b for b in backups if b[1] == family]
+        if opts.restore != "previous":
+            mine = [b for b in mine if b[0] == opts.restore]
+        else:  # newest state from before this script was in charge, else simply the newest
+            mine = [b for b in mine if not b[3]][-1:] or mine[-1:]
+        if not mine:
+            continue
+        backup_id, _, path, _ = mine[0]
+        prefix = "iptables" if family == 4 else "ip6tables"
+        restore = tool(prefix + "-restore")
+        if not restore:
+            raise Abort("%s-restore not found" % prefix)
+        blocks = table_blocks(read_text(path))
+        if "filter" not in blocks:
+            raise Abort("%s does not contain a filter table; not restoring it" % path)
+        for table in tables:
+            if table in blocks:
+                run([restore], stdin=blocks[table])
+        if ipset:
+            run([ipset, "destroy", "%s%d" % (CHAIN, family)], check=False)
+        log("IPv%d: restored %s from backup %s (%s)" % (family, ", ".join(t for t in tables if t in blocks),
+                                                     backup_id, path))
+    return 0
 
 
 def load_ipset(ipset, family, cidrs):
@@ -482,16 +594,27 @@ def apply(cidrs, opts):
             "loading and packet matching much faster.")
 
     firewalls = [Firewall(family) for family in sorted(cidrs)]
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    for fw in firewalls:
+        saved = fw.backup(opts.backup_dir, stamp)
+        if saved:
+            log("Current IPv%d rules saved to %s (undo with --restore)" % (fw.family, saved))
     for fw in firewalls:  # nothing below is used by live traffic until switch()
         if use_ipset:
             load_ipset(ipset, fw.family, cidrs[fw.family])
             fw.fill_stage(["-m set --match-set %s%d src" % (CHAIN, fw.family)])
         else:
             fw.fill_stage(["-s " + cidr for cidr in cidrs[fw.family]])
+    log_limit = None if opts.no_log else (opts.log_limit or "")
     for fw in firewalls:
-        fw.switch(opts.flush_nat_mangle)
+        try:
+            fw.switch(opts.flush_nat_mangle, log_limit)
+        except Abort as exc:
+            hint = "" if opts.no_log else " If this system has no LOG target, run again with --no-log."
+            raise Abort("%s%s" % (exc, hint))
     for fw in firewalls:
         fw.cleanup()
+        fw.remember(opts.backup_dir)
         if ipset and not use_ipset:  # left over from an earlier run with the ipset backend
             run([ipset, "destroy", "%s%d" % (CHAIN, fw.family)], check=False)
     return "ipset" if use_ipset else "iptables rules"
@@ -522,7 +645,9 @@ def parse_args(argv):
                "  sudo %(prog)s gr\n"
                "  sudo %(prog)s gr --mode permissive --allow 203.0.113.7\n"
                "  %(prog)s gr cy --mode permissive --dry-run --output allowed.txt\n"
-               "  %(prog)s gr --mode permissive --check 198.51.100.25",
+               "  %(prog)s gr --mode permissive --check 198.51.100.25\n"
+               "  %(prog)s gr --mode permissive --export-json gr-permissive.json\n"
+               "  sudo %(prog)s --restore",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("countries", nargs="*", metavar="COUNTRY",
                         help="ISO 3166 two-letter country code(s), e.g. gr cy de")
@@ -550,11 +675,34 @@ def parse_args(argv):
                         help="say whether this address would be allowed and why (repeatable; "
                              "implies --dry-run)")
     action.add_argument("--output", metavar="FILE", help="write the final CIDR list to FILE ('-' = stdout)")
+    action.add_argument("--export-json", metavar="FILE",
+                        help="write what would be allowed (countries, mode, sources and every "
+                             "address block) to FILE as JSON ('-' = stdout) and stop; the "
+                             "firewall is not touched")
     action.add_argument("--backend", choices=["auto", "ipset", "iptables"], default="auto",
                         help="auto uses ipset when installed (faster for big lists), "
                              "otherwise one iptables rule per block")
     action.add_argument("--flush-nat-mangle", action="store_true",
-                        help="also empty the nat and mangle tables, as the old shell script did")
+                        help="also empty the nat and mangle tables, as the old shell script did "
+                             "(with --restore: also put those two tables back)")
+
+    logging = parser.add_argument_group("logging of blocked traffic")
+    logging.add_argument("--no-log", action="store_true",
+                         help="do not log dropped packets (default: every dropped packet is "
+                              "written to the kernel log, tagged '%s')" % LOG_PREFIX)
+    logging.add_argument("--log-limit", metavar="RATE",
+                         help="log at most this many dropped packets, e.g. 10/second or 600/minute "
+                              "(default: no limit)")
+
+    undo = parser.add_argument_group("undo")
+    undo.add_argument("--restore", nargs="?", const="previous", metavar="BACKUP",
+                      help="put the firewall back as it was before this script changed it, then "
+                           "exit. Without a value: the most recent state saved from before the "
+                           "script was in charge. With a value: that backup from --list-backups")
+    undo.add_argument("--list-backups", action="store_true", help="list saved firewall states and exit")
+    undo.add_argument("--backup-dir", metavar="DIR",
+                      help="where firewall states are saved before each change (default "
+                           "/var/lib/allow-country, or ~/.local/state/allow-country when not root)")
 
     safety = parser.add_argument_group("safety")
     safety.add_argument("--allow-partial", action="store_true",
@@ -569,7 +717,11 @@ def parse_args(argv):
     safety.add_argument("--timeout", type=float, default=60, metavar="SECONDS",
                         help="network timeout per download (default 60)")
     opts = parser.parse_args(argv)
-    if opts.list_sources:
+    if opts.log_limit and not re.fullmatch(r"[1-9]\d*/(s|sec|second|m|min|minute|h|hour|d|day)", opts.log_limit):
+        parser.error("--log-limit looks like 10/second, 600/minute, 5000/hour or 1/day")
+    if opts.list_sources or opts.list_backups or opts.restore:
+        if opts.countries and (opts.restore or opts.list_backups):
+            parser.error("--restore and --list-backups take no country codes")
         return opts
     if not opts.countries:
         parser.error("give at least one country code, e.g. gr")
@@ -623,10 +775,27 @@ def main(argv=None):
             print("%-16s %-11s %s" % (name, tier, description))
         return 0
 
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    if not opts.backup_dir:
+        opts.backup_dir = "/var/lib/allow-country" if is_root else os.path.join(
+            os.path.expanduser("~"), ".local", "state", "allow-country")
+    if opts.list_backups:
+        backups = list_backups(opts.backup_dir)
+        for backup_id, family, path, ours in backups:
+            print("%-18s IPv%d  %5d rules  %s%s" % (
+                backup_id, family, sum(1 for l in read_text(path).splitlines() if l.startswith("-A ")),
+                path, "  (already had country rules)" if ours else ""))
+        if not backups:
+            log("No backups in %s" % opts.backup_dir)
+        return 0
+    if opts.restore:
+        if not is_root:
+            raise Abort("changing the firewall needs root: run with sudo")
+        return restore_backup(opts)
+
     ccs = frozenset(cc.upper() for cc in opts.countries)
     families = {4, 6} if opts.ipv6 else {4}
-    dry_run = opts.dry_run or bool(opts.check)
-    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    dry_run = opts.dry_run or bool(opts.check) or bool(opts.export_json)
     if not dry_run and not is_root:
         raise Abort("changing the firewall needs root: run with sudo, or add --dry-run to preview")
     if not opts.cache_dir:
@@ -681,6 +850,29 @@ def main(argv=None):
                 fh.write(text)
             log("List written to %s" % opts.output)
 
+    if opts.export_json:
+        export = {
+            "generated": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "countries": sorted(ccs),
+            "mode": "custom" if opts.sources else opts.mode,
+            "sources": {name: dict(
+                {"tier": SOURCES[name][0] if name in SOURCES else "permissive",
+                 "status": res.status},
+                **{"ipv%d_addresses" % f: size(res.ranges[f]) for f in sorted(families)})
+                for name, res in results.items()},
+            "always_allowed": [c for f in sorted(families) for c in to_cidrs(merge(extra[f]), f)],
+        }
+        for f in sorted(families):
+            export["ipv%d" % f] = {"addresses": size(total[f]), "block_count": len(cidrs[f]),
+                                   "blocks": cidrs[f]}
+        text = json.dumps(export, indent=1) + "\n"
+        if opts.export_json == "-":
+            sys.stdout.write(text)
+        else:
+            with open(opts.export_json, "w") as fh:
+                fh.write(text)
+            log("Export written to %s" % opts.export_json)
+
     if opts.check:
         blocked = 0
         log("")
@@ -733,6 +925,7 @@ def main(argv=None):
                         "connections from there would be dropped. Nothing was changed. Add "
                         "--allow %s (or --force to apply anyway)." % (ip, ip))
 
+    os.makedirs(opts.backup_dir, mode=0o700, exist_ok=True)
     backend = apply(cidrs, opts)
     state[key] = {"v%d" % f: size(total[f]) for f in families}
     state[key]["applied"] = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -741,6 +934,9 @@ def main(argv=None):
 
     log("Firewall updated ({}): IPv4 {:,} blocks{}.".format(
         backend, len(cidrs[4]), ", IPv6 {:,} blocks".format(len(cidrs[6])) if 6 in families else ""))
+    if not opts.no_log:
+        log("Dropped packets are logged with the tag '%s' (search: journalctl -k -g %s)."
+            % (LOG_PREFIX, LOG_PREFIX))
     if 6 not in families:
         log("Note: IPv6 was not touched. Add --ipv6 to filter it as well.")
     return 0
